@@ -1,0 +1,32 @@
+#!/bin/sh
+# 猫点饭主题设为默认 + 启用仪表盘采集服务（首启执行）
+#
+# 主题包自带的 30-luci-theme-maofan 只注册主题、不切换当前主题（保留当前选择）。
+# 固件要默认用 Maofan，就在这里显式设 mediaurlbase；
+# 只在当前仍是默认的 bootstrap 时才改，以后在 LuCI 里手动换回 argon 不会被升级重置。
+
+log() { logger -t maofan-theme "$@"; }
+
+cur="$(uci -q get luci.main.mediaurlbase 2>/dev/null)"
+if [ -z "$cur" ] || [ "$cur" = "/luci-static/bootstrap" ]; then
+	if [ -d /www/luci-static/maofan ]; then
+		uci -q set luci.themes.Maofan=/luci-static/maofan
+		uci -q set luci.main.mediaurlbase=/luci-static/maofan
+		uci -q commit luci
+		log "默认主题 -> Maofan（原: ${cur:-未设置}）"
+	else
+		log "未找到 /www/luci-static/maofan，主题未切换"
+	fi
+else
+	log "当前主题已是 $cur，保持不动"
+fi
+
+# maofan-data 的 postinst 在镜像打包阶段被跳过（IPKG_INSTROOT），
+# 首次开机在这里启用采集服务，否则仪表盘没有数据
+if [ -x /etc/init.d/maofan-collector ]; then
+	/etc/init.d/maofan-collector enable >/dev/null 2>&1
+	/etc/init.d/maofan-collector restart >/dev/null 2>&1
+	log "maofan-collector 已启用"
+fi
+
+exit 0

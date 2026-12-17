@@ -13,13 +13,18 @@ diy-part2.sh    默认值定制：① 时区改中国（Asia/Shanghai, CST-8）
                 ② 5G WiFi：国家码 CN / 信道 auto / 频宽 160MHz
                 ③ 固件版本后追加「作者 + 构建时间」
 configs/        每机型一份精简 diffconfig（约 440 行，需 make defconfig 展开）
-files/          自定义 rootfs 文件，会自动拷进源码（sbin/tempinfo + 两个 uci-defaults））
+files/          自定义 rootfs 文件，会自动拷进源码（sbin/tempinfo + uci-defaults，
+                其中 93-wireguard-offload 首启开启软件流量卸载）
+profiles/<机型>/files/   机型专属 rootfs 文件，只在该机型编译时叠加
+                （fiberhome_hg5382a：etc/config/cpufreq 调频策略 performance）
 packages/npu-clanker-template/   可选插件包的 Makefile 模板（占位符 @PKG_NAME@ 等）
 scripts/        NPU 固件脚本：
                   build-npu-fw.sh         现编 ClankerNPU（拉源码 + riscv 工具链 + 体积自检）
                   gen-npu-fw-package.sh   把编出的镜像包成「可选插件包」
                   strip-default-npu-fw.sh 把 stock 固件从 target 的 DEFAULT_PACKAGES 里摘掉
                   apply-npu-dts.sh        给机型 DTS 补 WiFi 卸载保留内存区 / firmware-name
+                WireGuard 加速脚本：
+                  bump-firewall4.sh       把源码里的 firewall4 升到含「WireGuard 流进软件流表」修复的版本
 ```
 
 ## diy 脚本
@@ -55,6 +60,12 @@ scripts/        NPU 固件脚本：
 |-----|------|
 | `luci-app-pon-status` | PON 光模块卡片：**温度 / 收光 / 发光 / 偏置电流 / 供电电压**，表格形式显示在概览页「系统」下一格 |
 | `luci-app-natmode` | NAT 类型三选一：**全锥形 NAT1 / 受限型 NAT3 / 全对称型 NAT4**，菜单「网络 → NAT 类型」 |
+
+**默认开启（clone）**：
+
+| 开关 | 包 | 作用 |
+|------|-----|------|
+| `ADD_THEME_MAOFAN` | `huladabang/luci-theme-maofan`（4 个包） | 猫点饭主题 + 家庭网络仪表盘：`luci-theme-maofan` / `luci-app-maofan` / `maofan-data` / `maofan-stun`，默认主题由 `files/etc/uci-defaults/92-maofan-theme` 设为 Maofan |
 
 其余默认关闭：`ADD_PASSWALL` / `ADD_OPENCLASH` / `ADD_MOSDNS` / `ADD_LUCKY` /
 `ADD_TAILSCALE` / `ADD_OPENLIST` / `ADD_SMARTDNS`。
@@ -175,6 +186,80 @@ SHOW_PON_OPTICS=0    # 只显示温度（CPU / WiFi / PON）
 `ponctl` 是 Rust 二进制、只读 sysfs，开销可忽略。
 但注意 `luci-app-pon-status` 卡片同样每 3 秒调一次 `ponctl`，
 两者叠加即约每 1.5 秒一次 `ponctl` 调用 —— 若在意，把 `SHOW_PON_OPTICS` 设 `0` 即可减半。
+
+## WireGuard 加速（fiberhome_hg5382a）
+
+AN7581 的 NPU / PPE 只卸载普通转发，**不做 WireGuard 加解密**：ChaCha20-Poly1305 全部由
+4 核 A53 软算（ARM64 的 NEON 加速内核默认已启用）。所以这里能做的不是「让 NPU 跑 WireGuard」，
+而是**让转发这一段少走弯路、让 CPU 跑在高频**：
+
+| 措施 | 落点 | 作用 |
+|---|---|---|
+| firewall4 升到 2026-11-08 之后的 openwrt/firewall4 | `scripts/bump-firewall4.sh`（2.5 步，开关 `wg_fw4_bump`） | 旧版 fw4 不把 wg0 这类三层设备列进流表，WireGuard 流一直走传统转发路径；新版列出后走软件快速路径 |
+| 首启开启软件流量卸载 | `files/etc/uci-defaults/93-wireguard-offload` | 已有明确配置时不改动 |
+| 调频策略固定 `performance` | `profiles/fiberhome_hg5382a/files/etc/config/cpufreq` | 基座默认 `ondemand`，负载上来前可能停在 500 MHz；可在「Airoha SoC 状态页」改回 |
+| WireGuard 配置工具 | `configs/fiberhome_hg5382a.config` | `wireguard-tools` + `luci-proto-wireguard` + `qrencode` |
+
+同时该机型配置**去掉了 IPTV 与代理**：`luci-app-iptv`、`luci-app-rtp2httpd`、TProxy / socket
+内核模块、passwall / openclash / nikki / mihomo 均显式 `is not set`（基座 `configs/an7581.config`
+里 IPTV 三项是 `=y`，必须显式关掉）。`fiberhome_hg5585f-ct` 等其他机型不受影响，
+代理插件校验也只对该机型执行。
+
+**使用要点**
+
+1. `wg0` 要加进某个防火墙区域的「网络」列表（如 wan 区），否则 fw4 不会为它建流表钩子。
+2. 升级后的 fw4 也会把网桥端口、VLAN / PPPoE 下层设备列进软件流表，等于**软件卸载第一次
+   真正生效**。若出现 PPPoE / IPv6 下的视频卡顿或断流，先把 `wg_fw4_bump` 设为 `false`
+   回到源码自带版本对比，或在「防火墙 → 流量卸载」里关掉软件卸载。
+3. `bump-firewall4.sh` 会修正 ponwrt 自带全锥形 NAT 补丁在新版上的失败 hunk，并用目标版本
+   源码把全部 firewall4 补丁试打一遍，打不上直接失败，不会拖到编译阶段才报错。
+4. 加解密本身仍是 CPU 瓶颈，量级可参考同平台实测（加密类代理约 100 Mbps、CPU 70%+）。
+
+## L2TP（fiberhome_hg5382a）
+
+| 包 | 来源 | 作用 |
+|---|---|---|
+| `kmod-l2tp` | 源码基座 | `l2tp_core` / `l2tp_netlink`，L2TP 核心 |
+| `kmod-pppol2tp` | 源码基座 | `l2tp_ppp.ko`，PPPoL2TP |
+| `ppp-mod-pppol2tp` | 源码基座 | pppd 的 `pppol2tp.so` 插件 |
+| `xl2tpd` | immortalwrt packages | 守护进程，客户端 / 服务端都用它 |
+
+LuCI 的 L2TP 协议页在 `luci-proto-ppp` 里（原本已选），所以不用另加协议包。
+用法：网络 → 接口 → 添加新接口 → 协议选「L2TP」，填入服务器、用户名、密码即可；
+做服务端时 xl2tpd 的配置在 `/etc/xl2tpd/`，并发数等参数自行按需改。
+L2TPv3 的 `kmod-l2tp-eth` / `kmod-l2tp-ip` 没有勾选。
+
+L2TP 的加速和 WireGuard 走同一套：经 l2tp/ppp 接口转发的内层流享受软件流表快速路径
+（firewall4 升级 + 首启开启软件卸载）、CPU 固定 performance。L2TPv2 自身不加密，
+没有加密硬件可卸载，`pppol2tp` 由 CPU 处理；把 l2tp 接口归入防火墙区域后流表才生效。
+
+## WireGuard 内核里的"加速"到底是什么
+
+没有单独的"wg 内核加速模块"可装。WireGuard 是内核模块（`kmod-wireguard`，已选），
+它在 AN7581 上能加速的部分只有三处，都已经配好：
+
+| 部分 | 状态 |
+|---|---|
+| 加解密（ChaCha20-Poly1305 / Curve25519 / BLAKE2s） | 内核库实现，ARM64 NEON 加速随 `CRYPTO_LIB_*_ARCH` 默认生效，`kmod-crypto-lib-*` 已选 |
+| 转发路径 | 软件流表快速路径：`kmod-nf-flow` + `kmod-nft-offload` 已选，`wg0` 进流表要靠升级后的 firewall4 + 首启开启软件卸载 |
+| 调频 | `profiles/fiberhome_hg5382a/files/etc/config/cpufreq` 固定 performance |
+
+NPU / PPE 不参与 WireGuard 加解密，这一点前面分析过，换任何内核模块都改变不了。
+L2TP 同理：它不加密所以没有加密卸载的问题，经 l2tp/ppp 接口的内层流同样吃软件流表快速路径。
+
+## fiberhome_hg5382a 移除清单
+
+| 类别 | 移除的内容 |
+|---|---|
+| IPTV | `luci-app-iptv`、`luci-i18n-iptv-zh-cn`、`luci-app-rtp2httpd` |
+| 代理 | passwall / passwall2 / openclash / nikki / momo / mihomo-meta，以及 `kmod-nft-tproxy`、`kmod-nft-socket`、`kmod-nf-tproxy`、`kmod-nf-socket` |
+| WiFi | `wifi-scripts`、`kmod-mt76-*`、`kmod-mt7915e`、`kmod-mt7916-firmware`、`kmod-mac80211`、`kmod-cfg80211`、`wpad-*`、`hostapd-*`、`wireless-regdb`、`iw`、`iwinfo`，以及 `MAC80211_DEBUGFS` / `MAC80211_MESH` 开关 |
+| USB 与存储 | `kmod-usb-*`（core / xhci / ehci / ohci / uhci / usb2 / usb3 / storage / serial / acm / net / hid）、`usb-modeswitch`、`usbutils`、`kmod-phy-airoha-usb`、`kmod-phy-airoha-an7583-usb`、`kmod-scsi-core`、`block-mount`、`e2fsprogs`、`exfat-mkfs` 及 ext4/exfat/vfat 模块 |
+
+保留：PON（`kmod-airoha-xpon`、`kmod-airoha-pon-frontend`、`airoha-pond`/`ponctl`/`pon-debug`、`luci-app-pon`、`kmod-airoha-paged-bosa`）、
+NPU / PPE 卸载（`airoha-en7581-npu-firmware`、`kmod-nf-flow`、`kmod-nft-offload`、`luci-app-airoha-npu`）、
+WireGuard、L2TP、Maofan 主题。
+而基座里这些项多为 `=m`（会编译但不明确关闭），配置里显式写 `is not set` 后连编译都省掉。
 
 ## Release 行为
 

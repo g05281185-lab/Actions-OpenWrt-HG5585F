@@ -35,6 +35,13 @@ ADD_LUCI_APP=true       # qwe3017/luci-app 仓库（monorepo）
                         #   ├─ luci-app-natmode     NAT 类型三选一（网络 → NAT 类型）
                         #   └─ luci-app-pon-status  PON 光模块卡片（概览页「系统」下一格）
 
+ADD_THEME_MAOFAN=true   # huladabang/luci-theme-maofan 猫点饭主题 + 仪表盘（同仓库 4 个包）
+                        #   ├─ luci-theme-maofan  主题本体
+                        #   ├─ luci-app-maofan    家庭网络仪表盘（概览页）
+                        #   ├─ maofan-data        仪表盘数据后端（ucode 采集 + rpcd）
+                        #   └─ maofan-stun        RFC 5780 STUN 探测（NAT 类型 / 公网端口）
+                        # 默认主题由 files/etc/uci-defaults/92-maofan-theme 设置
+
 clone() {  # clone <url> <dir> [branch]
   local url="$1" dir="$2" br="$3"
   [ -d "$dir" ] && { echo "已存在，跳过: $dir"; return 0; }
@@ -139,6 +146,31 @@ if [ "$ADD_AIROHA_NPU" = "true" ]; then
   echo "   po/zh_Hans: $(ls -1 "$PODIR/zh_Hans/" 2>/dev/null | tr '\n' ' ')"
 fi
 
+# --- 猫点饭主题 + 仪表盘（huladabang/luci-theme-maofan）---
+# 仓库是 monorepo，4 个包都在 packages/ 下，每个目录自带 Makefile，
+# 拷到 package/custom/<包名>/ 即可被 buildroot 扫到（目录名必须等于包名）。
+if [ "$ADD_THEME_MAOFAN" = "true" ]; then
+  MAOFAN_URL="https://github.com/huladabang/luci-theme-maofan"
+  MAOFAN_TMP="$(mktemp -d)/luci-theme-maofan"
+
+  if ! clone "$MAOFAN_URL" "$MAOFAN_TMP" main; then
+    echo "::error::luci-theme-maofan 拉取失败，主题与仪表盘会被 defconfig 剔除"
+    exit 1
+  fi
+
+  for p in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
+    if [ ! -f "$MAOFAN_TMP/packages/$p/Makefile" ]; then
+      echo "::error::$MAOFAN_TMP/packages/$p/Makefile 不存在，包无法被索引"
+      exit 1
+    fi
+    rm -rf "$PKG_DIR/$p"
+    cp -r "$MAOFAN_TMP/packages/$p" "$PKG_DIR/"
+    echo "✅ 已拷贝: $p  (版本 $(grep -m1 '^PKG_VERSION' "$PKG_DIR/$p/Makefile" 2>/dev/null | sed 's/PKG_VERSION:=//'))"
+  done
+
+  rm -rf "${MAOFAN_TMP%/luci-theme-maofan}"
+fi
+
 # --- passwall ---
 if [ "$ADD_PASSWALL" = "true" ]; then
   clone https://github.com/xiaorouji/openwrt-passwall-packages "$PKG_DIR/openwrt-passwall-packages" main
@@ -197,6 +229,13 @@ for p in luci-app-natmode luci-app-pon-status; do
     exit 1
   fi
 done
+
+# 猫点饭主题：config 里 4 个包都是 =y，少一个就会被 defconfig 静默剔除
+if [ "$ADD_THEME_MAOFAN" = "true" ]; then
+  for p in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
+    [ -d "$PKG_DIR/$p" ] || { echo "::error::$p 未拉到，config 里的 =y 会被 defconfig 剔除"; exit 1; }
+  done
+fi
 
 # ---------------------------------------------------------
 # 清理重复嵌套目录
@@ -287,6 +326,9 @@ if [ -n "$(ls -A "$PKG_DIR" 2>/dev/null)" ]; then
   [ "$ADD_AIROHA_NPU" = "true" ] && REQUIRED="$REQUIRED luci-app-airoha-npu"
   if [ "$ADD_LUCI_APP" = "true" ]; then
     REQUIRED="$REQUIRED luci-app-natmode luci-app-pon-status"
+  fi
+  if [ "$ADD_THEME_MAOFAN" = "true" ]; then
+    REQUIRED="$REQUIRED luci-theme-maofan luci-app-maofan maofan-data maofan-stun"
   fi
   HARD_MISS=""
   for r in $REQUIRED; do

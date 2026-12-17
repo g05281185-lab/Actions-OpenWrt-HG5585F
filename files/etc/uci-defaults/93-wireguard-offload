@@ -1,0 +1,26 @@
+#!/bin/sh
+# WireGuard 加速：开启软件流量卸载，让经 wg0 转发的流走流表快速路径。
+#
+# 背景：AN7581 的 NPU / PPE 不做 WireGuard 加解密，隧道流量只能由 CPU 转发。
+#   开启后，传统转发路径（netfilter 各 hook、路由查找）被旁路，CPU 只剩加解密本身。
+#   新版 firewall4（由 scripts/bump-firewall4.sh 升级）会把 wg0 这类三层设备也列进流表，
+#   旧版不列，所以单开这项在旧版上对 WireGuard 没有作用。
+#   硬件流量卸载（PPE）仍照常工作：硬件接得管的流交给 PPE，接不管的（包括 wg0 的）走软件快速路径。
+#
+# 注意：wg0 要加进某个防火墙区域的「网络」列表（例如 wan 区），否则 fw4 不会为它建流表钩子。
+# 只在本项未设置时写入默认值，已有明确配置（0 或 1）则不动，保留用户的选择。
+
+log() { logger -t wg-offload "$@"; }
+
+[ -f /etc/config/firewall ] || { log "未找到 /etc/config/firewall，跳过"; exit 0; }
+
+cur="$(uci -q get 'firewall.@defaults[0].flow_offloading')"
+if [ -z "$cur" ]; then
+	uci -q set 'firewall.@defaults[0].flow_offloading=1'
+	uci -q commit firewall
+	log "软件流量卸载已开启（WireGuard 流走快速路径）"
+else
+	log "软件流量卸载已有配置 flow_offloading=$cur，未改动"
+fi
+
+exit 0

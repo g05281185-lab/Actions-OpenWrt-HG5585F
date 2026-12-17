@@ -1,0 +1,14 @@
+# CPU 调频策略（WireGuard 加速之一）
+#
+# AN7581 的内核默认调频策略是 ondemand，负载上来前主频可能停在 500 MHz。
+# WireGuard 的加解密全在 CPU 上，长连接单流场景对主频很敏感，这里固定为 performance，
+# 让 4 个核心始终跑在最高频（HG5382A 为 1.2 GHz）。
+#
+# 这个文件与 luci-app-airoha-npu（状态页「CPU 频率」）共用同一个格式：
+#   - 开机时由 /etc/init.d/airoha-npu 重新写入；
+#   - 在该页面改策略会写回这里，重启后沿用。
+# 嫌发热 / 功耗高想改回去：把 governor0 改成 ondemand 即可（或在该页面切换）。
+# 代价：空闲时功耗与温度会比 ondemand 高一些。
+
+config cpufreq 'cpufreq'
+	option governor0 'performance'

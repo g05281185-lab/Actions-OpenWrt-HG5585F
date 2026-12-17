@@ -39,6 +39,12 @@ env:
   FW_BUILD_TIME: ''                 # 留空 = 自动取构建时时间（Asia/Shanghai）
   FW_DESC_SUFFIX: ''               # 留空 = "· qwe · <构建时间>"；填了则完全自定义
 
+  # ---- WireGuard 加速：firewall4 升级 ----
+  # 把源码里的 firewall4 升到 2026-11-08 之后的 openwrt/firewall4，wg0 的流才会进
+  # 软件流表快速路径（旧版不列三层设备，WireGuard 流全走传统转发路径）。
+  # 升级后若出现转发异常（例如 PPPoE/IPv6 视频卡顿），设为 false 回到源码自带版本。
+  WG_FW4_BUMP: ${{ github.event.inputs.wg_fw4_bump || 'true' }}
+
 on:
   # 提交 trigger/ 目录下的文件即触发一次编译（方便脚本化触发，不受 UI 限制）
   push:
@@ -190,6 +196,14 @@ on:
         options:
           - 'false'
           - 'true'
+      wg_fw4_bump:
+        description: 'WireGuard 加速：把 firewall4 升到含「WireGuard 流进软件流表」修复的版本 (true=升级；出问题设 false 回退)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
 
 # 最小权限：发布阶段需要 contents: write；清理阶段需要 actions: read/write
 permissions:
@@ -342,6 +356,21 @@ jobs:
           cd openwrt && echo "commit: $(git rev-parse --short HEAD)"
 
       # =========================================================
+      # 2.5 WireGuard 加速 —— 升级 firewall4（由 scripts/bump-firewall4.sh 完成）
+      #     AN7581 的 NPU 不做 WireGuard 加解密，隧道流量只能由 CPU 转发。
+      #     新版 firewall4 把 wg0 这类三层设备也列进流表，WireGuard 流得以走软件快速路径。
+      #     脚本会改版本号、修正 ponwrt 自带补丁在新版上的失败 hunk，
+      #     并用目标版本源码把全部 firewall4 补丁试打一遍，打不上就直接失败。
+      #     在克隆之后、下载缓存之前执行：新版源码包文件名不同，不会和旧缓存冲突。
+      # =========================================================
+      - name: Bump firewall4 for WireGuard software fastpath
+        if: env.WG_FW4_BUMP == 'true' && env.BUILD_SCOPE != 'toolchain-only'
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+          chmod +x "$GITHUB_WORKSPACE/scripts/"*.sh
+          PONWRT_DIR=. bash "$GITHUB_WORKSPACE/scripts/bump-firewall4.sh"
+
+      # =========================================================
       # 3. dl 下载缓存
       # =========================================================
       - name: Cache dl directory
@@ -492,6 +521,17 @@ jobs:
           # git 可能在 checkout 时丢掉 exec bit，rpcd 就执行不了 tempinfo
           [ -d files/sbin ] && chmod +x files/sbin/* 2>/dev/null
           [ -d files/etc/uci-defaults ] && chmod +x files/etc/uci-defaults/* 2>/dev/null
+
+          # =========================================================
+          # 机型专属 files/：只在该机型编译时叠加（通用 files/ 之后再盖一层）
+          #   profiles/fiberhome_hg5382a/files/etc/config/cpufreq
+          #     -> CPU 调频策略固定 performance（WireGuard 加速，仅 HG5382A）
+          # =========================================================
+          if [ "${PROFILE}" != "all" ] && [ -d "$GITHUB_WORKSPACE/profiles/${PROFILE}/files" ]; then
+            cp -r "$GITHUB_WORKSPACE/profiles/${PROFILE}/files/." files/
+            [ -d files/etc/uci-defaults ] && chmod +x files/etc/uci-defaults/* 2>/dev/null
+            echo "✅ 已叠加机型专属 files: profiles/${PROFILE}/files"
+          fi
 
           # =========================================================
           # 关键：先用源码自带的 configs/<soc>.config 基座打底
@@ -776,7 +816,10 @@ jobs:
           #   passwall、openclash 来自 immortalwrt feeds；
           #   nikki、mihomo-meta 来自 feeds.conf.default 里的 nikki feed。
           #   defconfig 会把 feeds 里不存在的包静默剔除，这里必须显式确认。
+          #   只有 fiberhome_hg5585f-ct 的 config 打开了这些代理，所以只对该机型校验；
+          #   其他机型（如 fiberhome_hg5382a，已去掉 IPTV 与代理）不做这项校验。
           # =========================================================
+          if [ "${PROFILE}" = "fiberhome_hg5585f-ct" ]; then
           PROXY_MISS=""
           for p in luci-app-passwall luci-app-openclash luci-app-nikki nikki mihomo-meta; do
             if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
@@ -795,6 +838,48 @@ jobs:
           for p in luci-app-passwall_INCLUDE_Xray luci-app-passwall_INCLUDE_SingBox luci-app-passwall_INCLUDE_Hysteria; do
             grep -q "^CONFIG_PACKAGE_${p}=y" .config || echo "::warning::${p} 未启用，对应内核不会编进固件"
           done
+          fi
+
+          # =========================================================
+          # WireGuard 加速相关包校验
+          #   所有机型：流表所需的内核模块必须在；
+          #   fiberhome_hg5382a：另要求 WireGuard 配置工具齐全（该机型 config 专门加了这几项）。
+          #   firewall4 的升级与补丁试打在「2.5 升级 firewall4」步骤已完成，这里确认版本号。
+          # =========================================================
+          WG_PKGS="kmod-nf-flow kmod-nft-offload"
+          [ "${PROFILE}" = "fiberhome_hg5382a" ] && WG_PKGS="$WG_PKGS kmod-wireguard wireguard-tools luci-proto-wireguard qrencode"
+          WG_MISS=""
+          for p in $WG_PKGS; do
+            if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              WG_MISS="$WG_MISS $p"
+              echo "  --- ${p} 未启用，诊断 ---"
+              echo "  1) 包索引: $(grep -c "Package: ${p}\$" tmp/.packageinfo 2>/dev/null || echo 0)"
+              echo "  2) feeds 链接: $([ -e "package/feeds/packages/${p}" ] || [ -e "package/feeds/luci/${p}" ] && echo 存在 || echo 不存在或来自源码基座)"
+            fi
+          done
+          if [ -n "$WG_MISS" ]; then
+            echo "::error::WireGuard 加速相关包在 defconfig 后未启用:$WG_MISS"
+            exit 1
+          fi
+          echo "✅ WireGuard 加速相关包校验通过 ($WG_PKGS)"
+
+          if [ "${PROFILE}" = "fiberhome_hg5382a" ]; then
+            # 该机型要求去掉 IPTV 与代理，残留则说明被基座或依赖拉回
+            LEFT=""
+            for p in luci-app-iptv luci-app-rtp2httpd luci-app-passwall luci-app-openclash luci-app-nikki kmod-nft-tproxy kmod-nf-tproxy; do
+              grep -q "^CONFIG_PACKAGE_${p}=y" .config && LEFT="$LEFT $p"
+            done
+            if [ -n "$LEFT" ]; then
+              echo "::warning::以下 IPTV / 代理包仍被选中（被基座或依赖拉入，未能移除）:$LEFT"
+            else
+              echo "✅ IPTV / 代理包已全部移除"
+            fi
+          fi
+
+          if [ "${WG_FW4_BUMP}" = "true" ]; then
+            FW4_VER=$(sed -n 's/^PKG_SOURCE_VERSION:=//p' package/network/config/firewall4/Makefile)
+            echo "firewall4 源码版本: $FW4_VER（含 WireGuard 流表修复的版本为 3722eadc 或更新）"
+          fi
 
           # 中文包（po 注入后才存在，缺失只警告不阻断）
           if ! grep -q "^CONFIG_PACKAGE_luci-i18n-airoha-npu-zh-cn=y" .config; then
